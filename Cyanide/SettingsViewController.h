@@ -42,6 +42,7 @@ typedef NS_ENUM(NSInteger, SettingsSection) {
     SectionCarPlay,
     SectionSwitcherAutoClose,
     SectionAutomationBanners,
+    SectionDakouBar,
     SectionCount,
 };
 
@@ -132,6 +133,11 @@ extern NSString * const kSettingsStatBarRefreshRateSec;
 
 extern NSString * const kSettingsNSBarEnabled;
 extern NSString * const kSettingsNSBarPosition;
+
+extern NSString * const kSettingsDakouBarEnabled;
+extern NSString * const kSettingsDakouBarShowFPS;
+extern NSString * const kSettingsDakouBarShowTime;
+extern NSString * const kSettingsDakouBarShowNet;
 
 extern NSString * const kSettingsNiceBarLiteEnabled;
 

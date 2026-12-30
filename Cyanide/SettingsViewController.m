@@ -30,6 +30,7 @@
 #import "tweaks/carplay_siri.h"
 #import "tweaks/silent_automations.h"
 #import "tweaks/statbar.h"
+#import "tweaks/dakoubar.h"
 #import "tweaks/experimental_tweaks.h"
 #import "tweaks/nsbar.h"
 #import "tweaks/nicebarlite.h"
@@ -572,6 +573,11 @@ NSString * const kSettingsStatBarShowLabels = @"StatBarShowLabels";
 NSString * const kSettingsStatBarNetworkOnly = @"StatBarNetworkOnly";
 NSString * const kSettingsStatBarRefreshRateSec = @"StatBarRefreshRateSec";
 
+NSString * const kSettingsDakouBarEnabled = @"DakouBarEnabled";
+NSString * const kSettingsDakouBarShowFPS = @"DakouBarShowFPS";
+NSString * const kSettingsDakouBarShowTime = @"DakouBarShowTime";
+NSString * const kSettingsDakouBarShowNet = @"DakouBarShowNet";
+
 NSString * const kSettingsNSBarEnabled = @"NSBarEnabled";
 NSString * const kSettingsNSBarPosition = @"NSBarPosition";
 
@@ -768,6 +774,8 @@ static volatile int g_springboard_session_seen = 0;
 static volatile int g_springboard_sandbox_escaped = 0;
 static volatile int g_statbar_live_running = 0;
 static volatile int g_statbar_live_stop_requested = 0;
+static volatile int g_dakoubar_live_running = 0;
+static volatile int g_dakoubar_live_stop_requested = 0;
 static volatile int g_labels_live_running = 0;        // iOS 17 Hide Labels loop
 static volatile int g_labels_live_stop_requested = 0;
 static volatile int g_nsbar_live_running = 0;
@@ -888,6 +896,7 @@ typedef struct {
 } SettingsSpringBoardTweakCleanupEntry;
 
 static void settings_request_statbar_stop(void) { g_statbar_live_stop_requested = 1; }
+static void settings_request_dakoubar_stop(void) { g_dakoubar_live_stop_requested = 1; }
 static void settings_request_labels_stop(void) { g_labels_live_stop_requested = 1; }
 static void settings_request_nsbar_stop(void) { g_nsbar_live_stop_requested = 1; }
 static void settings_request_nicebarlite_stop(void) { g_nicebarlite_live_stop_requested = 1; }
@@ -903,6 +912,7 @@ static BOOL settings_stagestrip_running(void) { return stagestrip_control_loop_r
 static void settings_request_livewp_stop(void) { g_livewp_live_stop_requested = 1; }
 
 static BOOL settings_statbar_running(void) { return g_statbar_live_running != 0; }
+static BOOL settings_dakoubar_running(void) { return g_dakoubar_live_running != 0; }
 static BOOL settings_labels_running(void) { return g_labels_live_running != 0; }
 // Hide Labels on iOS 17 installs a DURABLE -[SBIconView _shouldShowLabel] hook that
 // is meant to persist after Cyanide closes (that is the whole feature — it behaves
@@ -932,6 +942,12 @@ static bool settings_stop_statbar_registered(BOOL springboardWillDie)
 {
     (void)springboardWillDie;
     return statbar_stop_in_session();
+}
+
+static bool settings_stop_dakoubar_registered(BOOL springboardWillDie)
+{
+    (void)springboardWillDie;
+    return dakoubar_stop_in_session();
 }
 
 static bool settings_stop_nsbar_registered(BOOL springboardWillDie)
@@ -1091,6 +1107,7 @@ static void settings_each_springboard_cleanup_entry(void (^block)(const Settings
     // termination cleanup, live-loop waits, and applied-state reset stay in sync.
     const SettingsSpringBoardTweakCleanupEntry entries[] = {
         { kSettingsStatBarEnabled, "StatBar", settings_request_statbar_stop, settings_stop_statbar_registered, statbar_forget_remote_state, settings_statbar_running, YES, YES },
+        { kSettingsDakouBarEnabled, "DakouBar", settings_request_dakoubar_stop, settings_stop_dakoubar_registered, dakoubar_forget_remote_state, settings_dakoubar_running, YES, YES },
         // BOTH flags NO: Hide Labels is durable on its own (iOS 17 _shouldShowLabel
         // swizzle, iOS 18 config lever) and does NOT need the SpringBoard RemoteCall
         // session — nor termination cleanup — to persist. Either flag being YES makes
@@ -1302,6 +1319,9 @@ static const NSUInteger kLabelsLiveMaxTicks = 400000;
 static const useconds_t kNSBarLiveIntervalUS = 1000000;
 static const useconds_t kNSBarLiveBackgroundIntervalUS = 1500000;
 static const NSUInteger kNSBarLiveMaxTicks = 43200;
+static const useconds_t kDakouBarLiveIntervalUS = 1000000;
+static const useconds_t kDakouBarLiveBackgroundIntervalUS = 1500000;
+static const NSUInteger kDakouBarLiveMaxTicks = 43200;
 static const useconds_t kNiceBarLiteLiveIntervalUS = 1000000;
 static const useconds_t kNiceBarLiteLiveBackgroundIntervalUS = 1500000;
 static const NSUInteger kNiceBarLiteLiveMaxTicks = 43200;
@@ -6299,6 +6319,106 @@ static void settings_apply_nsbar_once_async(const char *reason)
     });
 }
 
+static void settings_start_dakoubar_live_loop(void)
+{
+    if (!settings_device_supported() || settings_cleanup_in_progress()) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (![d boolForKey:kSettingsDakouBarEnabled] || !g_springboard_rc_ready) return;
+
+    if (__sync_lock_test_and_set(&g_dakoubar_live_running, 1)) return;
+    g_dakoubar_live_stop_requested = 0;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSUInteger tick = 0;
+        NSUInteger failures = 0;
+        BOOL pausedForSleep = NO;
+        @try {
+            while ([d boolForKey:kSettingsDakouBarEnabled] &&
+                   !settings_cleanup_in_progress() &&
+                   !g_dakoubar_live_stop_requested &&
+                   tick < kDakouBarLiveMaxTicks) {
+                useconds_t intervalUS = settings_live_interval(kDakouBarLiveIntervalUS,
+                                                               kDakouBarLiveBackgroundIntervalUS);
+                if (!settings_statbar_screen_awake()) {
+                    if (!pausedForSleep) {
+                        pausedForSleep = YES;
+                        printf("[SETTINGS] DakouBar paused while screen is asleep\n");
+                    }
+                    settings_live_loop_sleep_interruptible(0,
+                                                           intervalUS,
+                                                           &g_dakoubar_live_stop_requested);
+                    continue;
+                }
+                if (pausedForSleep) {
+                    pausedForSleep = NO;
+                    printf("[SETTINGS] DakouBar resumed after screen wake\n");
+                }
+
+                bool ok = false;
+                @synchronized (settings_rc_lock()) {
+                    if (settings_cleanup_in_progress() ||
+                        ![d boolForKey:kSettingsDakouBarEnabled] ||
+                        !g_springboard_rc_ready) break;
+                    ok = dakoubar_apply_in_session([d boolForKey:kSettingsDakouBarShowFPS],
+                                                   [d boolForKey:kSettingsDakouBarShowTime],
+                                                   [d boolForKey:kSettingsDakouBarShowNet]);
+                    settings_mark_tweak_applied(kSettingsDakouBarEnabled,
+                                                ok && [d boolForKey:kSettingsDakouBarEnabled]);
+                }
+                if (tick == 0 || !ok) {
+                    printf("[SETTINGS] DakouBar live tick=%lu result=%d\n",
+                           (unsigned long)tick, ok);
+                }
+                failures = ok ? 0 : failures + 1;
+                if (failures >= settings_live_failure_limit(3)) break;
+                tick++;
+                settings_live_loop_sleep_interruptible(0,
+                    intervalUS,
+                    &g_dakoubar_live_stop_requested);
+            }
+        } @finally {
+            printf("[SETTINGS] DakouBar live loop exited ticks=%lu enabled=%d failures=%lu stop=%d\n",
+                   (unsigned long)tick,
+                   [d boolForKey:kSettingsDakouBarEnabled],
+                   (unsigned long)failures,
+                   g_dakoubar_live_stop_requested);
+            __sync_lock_release(&g_dakoubar_live_running);
+        }
+    });
+}
+
+static void settings_apply_dakoubar_once_async(const char *reason)
+{
+    if (!settings_device_supported() || settings_cleanup_in_progress()) return;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (![d boolForKey:kSettingsDakouBarEnabled] || !g_springboard_rc_ready) return;
+    if (g_dakoubar_live_running) return;
+
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        bool ok = false;
+        (void)settings_refresh_screen_awake_state(reason ?: "dakoubar apply");
+        if (!settings_screen_awake_cached()) {
+            printf("[SETTINGS] DakouBar lifecycle apply%s%s skipped: screen asleep\n",
+                   reason ? ": " : "", reason ?: "");
+            settings_start_dakoubar_live_loop();
+            return;
+        }
+        @synchronized (settings_rc_lock()) {
+            if (settings_cleanup_in_progress() ||
+                ![d boolForKey:kSettingsDakouBarEnabled] ||
+                !g_springboard_rc_ready) return;
+            ok = dakoubar_apply_in_session([d boolForKey:kSettingsDakouBarShowFPS],
+                                           [d boolForKey:kSettingsDakouBarShowTime],
+                                           [d boolForKey:kSettingsDakouBarShowNet]);
+            settings_mark_tweak_applied(kSettingsDakouBarEnabled,
+                                        ok && [d boolForKey:kSettingsDakouBarEnabled]);
+        }
+        printf("[SETTINGS] DakouBar lifecycle apply%s%s result=%d\n",
+               reason ? ": " : "", reason ?: "", ok);
+        settings_start_dakoubar_live_loop();
+        settings_notify_package_queue_changed_async();
+    });
+}
+
 static void settings_start_nicebarlite_live_loop(void)
 {
     if (!settings_device_supported() || settings_cleanup_in_progress()) return;
@@ -7170,6 +7290,7 @@ void settings_application_did_enter_background(void)
         ([d boolForKey:kSettingsAxonLiteEnabled]    && g_springboard_rc_ready) ||
         ([d boolForKey:kSettingsStatBarEnabled]     && g_springboard_rc_ready) ||
         ([d boolForKey:kSettingsNSBarEnabled]       && g_springboard_rc_ready) ||
+        ([d boolForKey:kSettingsDakouBarEnabled]    && g_springboard_rc_ready) ||
         ([d boolForKey:kSettingsNiceBarLiteEnabled] && g_springboard_rc_ready) ||
         ([d boolForKey:kSettingsGravityLiteEnabled] && g_springboard_rc_ready) ||
         themerLiveNeeded ||
@@ -7196,6 +7317,9 @@ void settings_application_did_enter_background(void)
     settings_sync_fastlockx_lite_for_screen_state_async("entered background");
     if ([d boolForKey:kSettingsNSBarEnabled] && g_springboard_rc_ready) {
         settings_apply_nsbar_once_async("entered background");
+    }
+    if ([d boolForKey:kSettingsDakouBarEnabled] && g_springboard_rc_ready) {
+        settings_apply_dakoubar_once_async("entered background");
     }
     if ([d boolForKey:kSettingsNiceBarLiteEnabled] && g_springboard_rc_ready) {
         settings_apply_nicebarlite_once_async("entered background");
@@ -7232,6 +7356,7 @@ void settings_application_will_enter_foreground(void)
     if (settings_cleanup_in_progress()) return;
     settings_apply_statbar_once_async("will enter foreground");
     settings_apply_nsbar_once_async("will enter foreground");
+    settings_apply_dakoubar_once_async("will enter foreground");
     settings_apply_nicebarlite_once_async("will enter foreground");
     settings_apply_axonlite_once_async("will enter foreground");
     settings_apply_labels_once_async("will enter foreground");
@@ -8294,6 +8419,7 @@ void settings_application_did_become_active(void)
     if (settings_cleanup_in_progress()) return;
     settings_apply_statbar_once_async("became active");
     settings_apply_nsbar_once_async("became active");
+    settings_apply_dakoubar_once_async("became active");
     settings_apply_nicebarlite_once_async("became active");
     settings_apply_axonlite_once_async("became active");
     settings_apply_labels_once_async("became active");
@@ -8367,6 +8493,14 @@ static BOOL settings_key_is_nsbar(NSString *key)
 {
     return [key isEqualToString:kSettingsNSBarEnabled] ||
            [key isEqualToString:kSettingsNSBarPosition];
+}
+
+static BOOL settings_key_is_dakoubar(NSString *key)
+{
+    return [key isEqualToString:kSettingsDakouBarEnabled] ||
+           [key isEqualToString:kSettingsDakouBarShowFPS] ||
+           [key isEqualToString:kSettingsDakouBarShowTime] ||
+           [key isEqualToString:kSettingsDakouBarShowNet];
 }
 
 static BOOL settings_key_is_nicebarlite(NSString *key)
@@ -9140,6 +9274,24 @@ static void settings_schedule_live_apply_for_key(NSString *key)
         return;
     }
 
+    if (settings_key_is_dakoubar(key)) {
+        if ([d boolForKey:kSettingsDakouBarEnabled] && g_springboard_rc_ready) {
+            settings_apply_dakoubar_once_async("live settings");
+        } else if (![d boolForKey:kSettingsDakouBarEnabled]) {
+            g_dakoubar_live_stop_requested = 1;
+            settings_mark_tweak_applied(kSettingsDakouBarEnabled, NO);
+            settings_notify_package_queue_changed_async();
+            if (g_springboard_rc_ready) {
+                dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                    @synchronized (settings_rc_lock()) {
+                        if (g_springboard_rc_ready) dakoubar_stop_in_session();
+                    }
+                });
+            }
+        }
+        return;
+    }
+
     if (settings_key_is_nicebarlite(key)) {
         BOOL forceWeatherRefresh = [key isEqualToString:kSettingsNiceBarLiteCelsius];
         if (forceWeatherRefresh || [key hasPrefix:kSettingsNiceBarLiteSlotKindPrefix]) {
@@ -9546,6 +9698,11 @@ void settings_register_defaults(void)
         kSettingsNSBarEnabled: @NO,
         kSettingsNSBarPosition: @(NSBarPositionTopLeft),
 
+        kSettingsDakouBarEnabled: @NO,
+        kSettingsDakouBarShowFPS:  @YES,
+        kSettingsDakouBarShowTime: @YES,
+        kSettingsDakouBarShowNet:  @YES,
+
         kSettingsNiceBarLiteEnabled: @NO,
         kSettingsNiceBarLiteCelsius: @YES,
         kSettingsNiceBarLiteLayoutTopSideInset: @0,
@@ -9833,6 +9990,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL springBoardPendingOnly = pendingOnly && !forceSpringBoardRefresh;
             BOOL statBarEnabled = [d boolForKey:kSettingsStatBarEnabled];
             BOOL nsBarEnabled = [d boolForKey:kSettingsNSBarEnabled];
+            BOOL dakouBarEnabled = [d boolForKey:kSettingsDakouBarEnabled];
             BOOL niceBarLiteEnabled = [d boolForKey:kSettingsNiceBarLiteEnabled];
             BOOL axonLiteEnabled = [d boolForKey:kSettingsAxonLiteEnabled];
             BOOL appSwitcherGridEnabled = [d boolForKey:kSettingsAppSwitcherGridEnabled];
@@ -9848,6 +10006,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL runDarkTweaks = settings_dark_tweaks_should_run(d, springBoardPendingOnly);
             BOOL runStatBar = settings_enabled_tweak_should_run(d, kSettingsStatBarEnabled, springBoardPendingOnly);
             BOOL runNSBar = settings_enabled_tweak_should_run(d, kSettingsNSBarEnabled, springBoardPendingOnly);
+            BOOL runDakouBar = settings_enabled_tweak_should_run(d, kSettingsDakouBarEnabled, springBoardPendingOnly);
             BOOL runNiceBarLite = settings_enabled_tweak_should_run(d, kSettingsNiceBarLiteEnabled, springBoardPendingOnly);
             BOOL runAxonLite = settings_enabled_tweak_should_run(d, kSettingsAxonLiteEnabled, springBoardPendingOnly);
             BOOL runAppSwitcherGrid = settings_enabled_tweak_should_run(d, kSettingsAppSwitcherGridEnabled, springBoardPendingOnly);
@@ -9885,7 +10044,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             BOOL cleanupDisabledSpringBoardTweaks = settings_disabled_applied_springboard_cleanup_needed(d);
             NSSet<NSString *> *scopedKeys = pendingOnly ? settings_run_only_keys() : nil;
             BOOL undoDarkTweaks = settings_dark_tweaks_undo_needed(d, scopedKeys);
-            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runNiceBarLite || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
+            BOOL needsSpringBoardWork = runSBTools || runSBC || runDarkTweaks || runStatBar || runNSBar || runDakouBar || runNiceBarLite || runAxonLite || runGravityLite || runLayoutExtras || restoreLayoutExtras || runAppSwitcherGrid || runFloatingDock || runLockedPreviews || relockPreviews || runAutoClose || runThemer || runSnowBoardLite || runLiveWP || runStageStrip || runFastLockXLite || runQuickLoader || runRepoTweaks || cleanupDisabledSpringBoardTweaks || undoDarkTweaks;
             BOOL needsSpringBoard = needsSpringBoardWork || forceSpringBoardRefresh;
 
             BOOL hasRunWork = patchSandboxExt || runPowercuff || resetPowercuff || runCarPlaySiri || needsSpringBoard;
@@ -9910,6 +10069,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (runLiveWP) total++;
             if (runStatBar) total++;
             if (runNSBar) total++;
+            if (runDakouBar) total++;
             if (runNiceBarLite) total++;
             if (runAxonLite) total++;
             if (runGravityLite) total++;
@@ -9933,6 +10093,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (restoreLayoutExtras) [enabledTweaks addObject:@"extras-restore"];
             if (runStatBar) [enabledTweaks addObject:@"statbar"];
             if (runNSBar) [enabledTweaks addObject:@"nsbar"];
+            if (runDakouBar) [enabledTweaks addObject:@"dakoubar"];
             if (runNiceBarLite) [enabledTweaks addObject:@"nicebar"];
             if (runAxonLite) [enabledTweaks addObject:@"axon"];
             if (runAppSwitcherGrid) [enabledTweaks addObject:@"app-switcher-grid"];
@@ -9964,6 +10125,7 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
             if (!hasRunWork) {
                 if (!statBarEnabled) g_statbar_live_stop_requested = 1;
                 if (!nsBarEnabled) g_nsbar_live_stop_requested = 1;
+                if (!dakouBarEnabled) g_dakoubar_live_stop_requested = 1;
                 if (!niceBarLiteEnabled) g_nicebarlite_live_stop_requested = 1;
                 if (!axonLiteEnabled) g_axonlite_live_stop_requested = 1;
                 if (!themerEnabled && !snowboardLiteEnabled) g_themer_live_stop_requested = 1;
@@ -10193,6 +10355,20 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                                  ok ? "[OK]" : "[WARN]",
                                  ok ? "showing network speed" : "did not start cleanly");
                         if (!ok) [runWarnings addObject:@"NSBar"];
+                    }
+
+                    if (runDakouBar) {
+                        settings_progress(&step, total, "Starting DakouBar overlay and live feed");
+                        bool ok = dakoubar_apply_in_session([d boolForKey:kSettingsDakouBarShowFPS],
+                                                            [d boolForKey:kSettingsDakouBarShowTime],
+                                                            [d boolForKey:kSettingsDakouBarShowNet]);
+                        settings_mark_tweak_applied(kSettingsDakouBarEnabled,
+                                                    ok && [d boolForKey:kSettingsDakouBarEnabled]);
+                        printf("[SETTINGS] DakouBar result=%d\n", ok);
+                        log_user("%s DakouBar %s.\n",
+                                 ok ? "[OK]" : "[WARN]",
+                                 ok ? "showing FPS / time / traffic overlay" : "did not start cleanly");
+                        if (!ok) [runWarnings addObject:@"DakouBar"];
                     }
 
                     if (runNiceBarLite) {
@@ -10507,6 +10683,11 @@ static void settings_run_actions_internal(BOOL pendingOnly, NSSet<NSString *> *r
                     settings_start_nsbar_live_loop();
                 } else if (!nsBarEnabled) {
                     g_nsbar_live_stop_requested = 1;
+                }
+                if (runDakouBar) {
+                    settings_start_dakoubar_live_loop();
+                } else if (!dakouBarEnabled) {
+                    g_dakoubar_live_stop_requested = 1;
                 }
                 if (runNiceBarLite) {
                     settings_start_nicebarlite_live_loop();
@@ -14858,6 +15039,16 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
     ];
 }
 
+- (NSArray<NSDictionary *> *)dakouBarRows
+{
+    return @[
+        @{ @"kind": @"toggle", @"key": kSettingsDakouBarEnabled,  @"title": @"Enabled" },
+        @{ @"kind": @"toggle", @"key": kSettingsDakouBarShowFPS,  @"title": @"Show FPS" },
+        @{ @"kind": @"toggle", @"key": kSettingsDakouBarShowTime, @"title": @"Show time" },
+        @{ @"kind": @"toggle", @"key": kSettingsDakouBarShowNet,  @"title": @"Show network speed" },
+    ];
+}
+
 - (NSArray<NSDictionary *> *)nicebarLiteRows
 {
     return @[
@@ -15362,6 +15553,10 @@ static const NSInteger kPasscodePreviewRow = 1;
                                                                        (long)[d integerForKey:kSettingsStatBarRefreshRateSec]]}];
     } else if (section == SectionNSBar) {
         [out addObject:@{@"title": @"Position", @"value": settings_nsbar_position_name([d integerForKey:kSettingsNSBarPosition])}];
+    } else if (section == SectionDakouBar) {
+        [out addObject:@{@"title": @"Show FPS",       @"value": [d boolForKey:kSettingsDakouBarShowFPS]  ? @"On" : @"Off"}];
+        [out addObject:@{@"title": @"Show time",      @"value": [d boolForKey:kSettingsDakouBarShowTime] ? @"On" : @"Off"}];
+        [out addObject:@{@"title": @"Show net speed", @"value": [d boolForKey:kSettingsDakouBarShowNet]  ? @"On" : @"Off"}];
     } else if (section == SectionNiceBarLite) {
         for (NSInteger i = 0; i < NiceBarLiteSlotCount; i++) {
             NSInteger kind = [d integerForKey:settings_nicebar_key(kSettingsNiceBarLiteSlotKindPrefix, i)];
@@ -15442,6 +15637,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         case SectionPowercuff: return self.powercuffRows;
         case SectionStatBar:   return self.statbarRows;
         case SectionNSBar:     return self.nsbarRows;
+        case SectionDakouBar:  return self.dakouBarRows;
         case SectionNiceBarLite: return self.nicebarLiteRows;
         case SectionAxonLite:  return self.axonLiteRows;
         case SectionAppSwitcherGrid: return self.appSwitcherGridRows;
@@ -15475,6 +15671,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         @{ @"title": @"SBCustomizer",       @"icon": @"square.grid.3x3.fill",                @"color": [UIColor systemBlueColor],   @"section": @(SectionSBC) },
         @{ @"title": @"StatBar",            @"icon": @"thermometer.medium",                  @"color": [UIColor systemRedColor],    @"section": @(SectionStatBar) },
         @{ @"title": @"NSBar",              @"icon": @"network",                             @"color": [UIColor systemBlueColor],   @"section": @(SectionNSBar) },
+        @{ @"title": @"DakouBar 大口浮条",   @"icon": @"gauge.with.dots.needle.50percent",    @"color": [UIColor systemTealColor],   @"section": @(SectionDakouBar) },
         @{ @"title": @"NiceBar Lite",       @"icon": @"textformat.size",                     @"color": [UIColor systemTealColor],   @"section": @(SectionNiceBarLite) },
         @{ @"title": @"Axon Lite",          @"icon": @"bell.badge.fill",                     @"color": [UIColor systemRedColor],    @"section": @(SectionAxonLite) },
 #if CYANIDE_EXPERIMENTAL_TWEAKS_AVAILABLE
@@ -15782,6 +15979,9 @@ UIViewController *settings_make_daemons_viewer(void)
     }
     if (s == SectionNSBar) {
         return @"Network speed overlay ported from d1y/cyanide-ios. When enabled, NSBar keeps a SpringBoard RemoteCall session open and refreshes roughly once per second.";
+    }
+    if (s == SectionDakouBar) {
+        return @"Live overlay by 大口吃饭 (Douyin @大口吃饭网络): FPS / time / network traffic pill under the status bar. When enabled, DakouBar keeps a SpringBoard RemoteCall session open and refreshes roughly once per second; it pauses while the screen is locked or asleep. FPS is measured in Cyanide while foregrounded and falls back to the panel maximum refresh rate in the background. The overlay resets on reboot/respring; run Cyanide again to restore it.";
     }
     if (s == SectionNiceBarLite) {
         return @"Tap a box to choose what it shows. NiceBar Lite places plain text in the configured status-bar slots around the notch or Dynamic Island, including the bottom center position. Weather is fetched from your current location through Open-Meteo and follows the Celsius toggle.";
